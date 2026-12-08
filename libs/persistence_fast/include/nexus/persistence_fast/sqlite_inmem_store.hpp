@@ -228,9 +228,11 @@ public:
     select(const domain::TableName& table, const domain::PredicatePtr& predicate) const {
         std::lock_guard lock(mutex_);
         std::vector<domain::RowPtr> results;
-        persistence::detail::Statement s(db_,
-            "SELECT row_key, fields FROM nexus_rows WHERE table_name=?");
+        const std::string* key = predicate ? persistence::detail::pinned_key(*predicate) : nullptr;
+        persistence::detail::Statement s(db_, key ? "SELECT row_key, fields FROM nexus_rows WHERE table_name=? AND row_key=?"
+                                                  : "SELECT row_key, fields FROM nexus_rows WHERE table_name=?");
         sqlite3_bind_text(s.get(), 1, table.value().c_str(), -1, SQLITE_TRANSIENT);
+        if (key) sqlite3_bind_text(s.get(), 2, key->c_str(), -1, SQLITE_TRANSIENT);
         while (sqlite3_step(s.get()) == SQLITE_ROW) {
             std::string k(reinterpret_cast<const char*>(sqlite3_column_text(s.get(), 0)),
                           static_cast<std::size_t>(sqlite3_column_bytes(s.get(), 0)));

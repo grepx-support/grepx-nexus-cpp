@@ -113,6 +113,20 @@ inline std::string default_db_path() {
     return executable_dir() + "/nexus_data.db";
 }
 
+// The key a predicate pins the row to: `transaction_id = '<key>'`, alone or inside ANDs. Every writer stores a row's
+// transaction_id equal to its row_key, so that row comes straight off the primary key instead of decoding the whole
+// table - request/answer polling and Reader.one() are key lookups, and request tables only ever grow.
+inline const std::string* pinned_key(const domain::Predicate& predicate) {
+    if (const auto* c = std::get_if<domain::Comparison>(&predicate.node)) {
+        return c->field == "transaction_id" && c->op == domain::CompareOp::Eq ? std::get_if<std::string>(&c->value) : nullptr;
+    }
+    if (const auto* a = std::get_if<domain::And>(&predicate.node)) {
+        if (const auto* k = a->lhs ? pinned_key(*a->lhs) : nullptr) return k;
+        return a->rhs ? pinned_key(*a->rhs) : nullptr;
+    }
+    return nullptr;
+}
+
 } // namespace detail
 
 // Default-constructible (same shape SnapshotTraits::Store is expected
@@ -319,8 +333,11 @@ public:
         std::lock_guard lock(mutex_);
         std::vector<domain::RowPtr> results;
 
-        detail::Statement stmt(db_, "SELECT row_key, fields FROM nexus_rows WHERE table_name = ?");
+        const std::string* key = predicate ? detail::pinned_key(*predicate) : nullptr;
+        detail::Statement stmt(db_, key ? "SELECT row_key, fields FROM nexus_rows WHERE table_name = ? AND row_key = ?"
+                                        : "SELECT row_key, fields FROM nexus_rows WHERE table_name = ?");
         sqlite3_bind_text(stmt.get(), 1, table.value().c_str(), -1, SQLITE_TRANSIENT);
+        if (key) sqlite3_bind_text(stmt.get(), 2, key->c_str(), -1, SQLITE_TRANSIENT);
 
         while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
             std::string key(reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)),
