@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -108,6 +109,23 @@ private:
 //      own location does not. This is what makes "where did it put the
 //      file" have exactly one answer regardless of how nexus_server
 //      was started — see executable_dir().
+// The transaction id a predicate pins down (transaction_id = '...' on its own or AND-ed with anything; never under an
+// OR) - a request row's key IS its transaction id (every client writes them equal), so such a select can be answered
+// from the primary-key index instead of reading and decoding the whole table.
+inline std::optional<std::string> pinned_transaction_id(const domain::PredicatePtr& p) {
+    if (!p) return std::nullopt;
+    if (const auto* c = std::get_if<domain::Comparison>(&p->node)) {
+        if (c->op == domain::CompareOp::Eq && c->field == "transaction_id")
+            if (const auto* s = std::get_if<std::string>(&c->value)) return *s;
+        return std::nullopt;
+    }
+    if (const auto* a = std::get_if<domain::And>(&p->node)) {
+        if (auto l = pinned_transaction_id(a->lhs)) return l;
+        return pinned_transaction_id(a->rhs);
+    }
+    return std::nullopt;
+}
+
 inline std::string default_db_path() {
     if (const char* env = std::getenv("NEXUS_DB_PATH")) return env;
     return executable_dir() + "/nexus_data.db";
@@ -135,6 +153,13 @@ public:
         // Several connections share this file (rows, login audit, accounts): wait up to 5 s for a
         // writer instead of failing at once with SQLITE_BUSY (no cost when there is no contention).
         sqlite3_busy_timeout(db_, 5000);
+        // Write-ahead log: a commit appends to the log instead of rewriting pages, and readers never wait for a
+        // writer. synchronous=NORMAL syncs at checkpoints, not every commit: nothing is lost if a program crashes
+        // (only a power cut can drop the last moments). NEXUS_SYNC=FULL keeps a sync on every commit.
+        sqlite3_exec(db_, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
+        const char* sync = std::getenv("NEXUS_SYNC");
+        std::string pragma = std::string("PRAGMA synchronous=") + (sync && std::string(sync) == "FULL" ? "FULL" : "NORMAL");
+        sqlite3_exec(db_, pragma.c_str(), nullptr, nullptr, nullptr);
     }
 
     // So the server can print exactly which file it opened on startup —
@@ -318,6 +343,26 @@ public:
     select(const domain::TableName& table, const domain::PredicatePtr& predicate) const {
         std::lock_guard lock(mutex_);
         std::vector<domain::RowPtr> results;
+
+        // "transaction_id = X": the row whose key is X, by the primary-key index - one row read, not the table.
+        // Rows are written with key == transaction_id; if the row is missing or says otherwise, fall back to the
+        // full read below so the answer is exactly what it always was.
+        if (auto id = detail::pinned_transaction_id(predicate)) {
+            detail::Statement one(db_, "SELECT row_key, fields FROM nexus_rows WHERE table_name = ? AND row_key = ?");
+            sqlite3_bind_text(one.get(), 1, table.value().c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(one.get(), 2, id->c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(one.get()) == SQLITE_ROW) {
+                std::string fields_text(reinterpret_cast<const char*>(sqlite3_column_text(one.get(), 1)),
+                                         static_cast<std::size_t>(sqlite3_column_bytes(one.get(), 1)));
+                auto row = std::make_shared<const domain::Row>(domain::RowKey{*id}, detail::decode_fields(fields_text));
+                auto tx = row->fields().find("transaction_id");
+                const auto* txs = tx == row->fields().end() ? nullptr : std::get_if<std::string>(&tx->second);
+                if (txs && *txs == *id) {
+                    if (domain::matches(predicate, *row)) results.push_back(row);
+                    return results;
+                }
+            }
+        }
 
         detail::Statement stmt(db_, "SELECT row_key, fields FROM nexus_rows WHERE table_name = ?");
         sqlite3_bind_text(stmt.get(), 1, table.value().c_str(), -1, SQLITE_TRANSIENT);

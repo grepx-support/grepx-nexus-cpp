@@ -28,6 +28,7 @@ _next_conn_id = itertools.count(1)
 class TcpConnection(ConnectionInterface):
     def __init__(self, host: str, port: int):
         self._sock = socket.create_connection((host, port))
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # each request leaves at once (no ~40 ms Nagle wait)
         self._buf = b""
         # Purely for log correlation, same idea as nexus_server's conn_id —
         # one NexusClient can hold two connections at once (the persistent
@@ -37,7 +38,7 @@ class TcpConnection(ConnectionInterface):
         logger.debug("conn=%d connected to %s:%d", self.conn_id, host, port)
 
     def send_line(self, line: str) -> None:
-        logger.info("conn=%d REQUEST: %s", self.conn_id, line)
+        logger.debug("conn=%d REQUEST: %s", self.conn_id, line[:300])
         self._sock.sendall((line + "\n").encode())
 
     def recv_line(self) -> Optional[str]:
@@ -49,7 +50,7 @@ class TcpConnection(ConnectionInterface):
             self._buf += chunk
         line, _, self._buf = self._buf.partition(b"\n")
         text = line.decode().rstrip("\r")
-        logger.info("conn=%d RESPONSE: %s", self.conn_id, text)
+        logger.debug("conn=%d RESPONSE: %s", self.conn_id, text[:300])
         return text
 
     def close(self) -> None:

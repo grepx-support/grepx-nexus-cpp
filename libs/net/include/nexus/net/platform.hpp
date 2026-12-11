@@ -34,6 +34,9 @@ inline void enable_keepalive(socket_handle handle) {
     BOOL keepalive = TRUE;
     setsockopt(handle, SOL_SOCKET, SO_KEEPALIVE,
                reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+    // Send each reply at once (no Nagle wait for an ACK the other side delays ~40 ms): one request, one reply.
+    BOOL nodelay = TRUE;
+    setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
     tcp_keepalive settings{};
     settings.onoff = 1;
@@ -77,6 +80,10 @@ inline void close_socket(socket_handle s) { ::close(s); }
 inline void enable_keepalive(socket_handle handle) {
     int keepalive = 1;
     setsockopt(handle, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+    // Send each reply at once: without TCP_NODELAY a reply sent in pieces waits for the client's delayed ACK
+    // (~40 ms on Linux) - paid on every request/response round trip.
+    int nodelay = 1;
+    setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 #ifdef __linux__
     int idle = 5, interval = 2, count = 3;
     setsockopt(handle, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));

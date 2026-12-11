@@ -92,6 +92,32 @@ namespace {
     // close enough together to eyeball.
     std::atomic<std::uint64_t> next_connection_id{1};
 
+    // What a request / reply line is logged as. NEXUS_LOG_TRAFFIC=summary (default): the verb, table and key and the
+    // size - never the data (a row of a job, a person, a password) and never a whole result set line by line;
+    // full: every line in full (the old behaviour, for debugging - it writes all the data to the log); off: nothing
+    // per request. Logging every row in full made the log grow by the size of every answer, on every request.
+    enum class Traffic { Off, Summary, Full };
+    inline Traffic traffic_mode() {
+        static const Traffic mode = [] {
+            const char* v = std::getenv("NEXUS_LOG_TRAFFIC");
+            std::string s = v ? v : "summary";
+            return s == "full" ? Traffic::Full : s == "off" ? Traffic::Off : Traffic::Summary;
+        }();
+        return mode;
+    }
+
+    inline std::string summary_of(const std::string& line) {
+        std::istringstream in(line);
+        std::string verb, a, b;
+        in >> verb >> a >> b;
+        std::string size = " (" + std::to_string(line.size()) + " bytes)";
+        if (verb == "SUBMIT" || verb == "INSERT" || verb == "TRANSITION" || verb == "EVENT") return verb + " " + a + " " + b + size;
+        if (verb == "SELECT" || verb == "SUBSCRIBE") return line.size() > 240 ? line.substr(0, 240) + "..." : line;
+        if (verb == "AUTH" || verb == "LOGIN" || verb == "HELLO") return verb + " " + a;     // never a password
+        if (verb == "ROW") return verb + " " + a + size;
+        return line.size() > 80 ? verb + size : line;                 // OK / ERR ... are short; anything long: its verb
+    }
+
     template<typename Engine>
     void handle_connection(server::ConnectionPtr connection, Engine &engine, std::uint64_t conn_id) {
         // application_name and current_key are mutable and captured by
@@ -120,8 +146,18 @@ namespace {
         // full at Info level, tagged with conn_id/app/key, for exactly
         // the kind of "what did the client actually send / what did we
         // actually reply" debugging that summarized logs don't answer.
+        std::size_t rows_sent = 0;
         auto send = [&](const std::string &line) {
-            logging::log().info(ctx() + "RESPONSE: " + line);
+            const auto mode = traffic_mode();
+            if (mode == Traffic::Full) {
+                logging::log().info(ctx() + "RESPONSE: " + line);
+            } else if (mode == Traffic::Summary) {
+                if (line.rfind("ROW ", 0) == 0) ++rows_sent;                // a result set: counted, not copied
+                else {
+                    logging::log().info(ctx() + "RESPONSE: " + (line == "END" ? "END rows=" + std::to_string(rows_sent) : summary_of(line)));
+                    rows_sent = 0;
+                }
+            }
             return connection->send_line(line);
         };
 
@@ -155,7 +191,8 @@ namespace {
                 if (auto *r = std::get_if<protocol::TransitionRequest>(&*request)) current_key = r->key;
                 else if (auto *r = std::get_if<protocol::SubmitRequest>(&*request)) current_key = r->key;
             }
-            logging::log().info(ctx() + "REQUEST: " + *line);
+            if (traffic_mode() == Traffic::Full) logging::log().info(ctx() + "REQUEST: " + *line);
+            else if (traffic_mode() == Traffic::Summary) logging::log().info(ctx() + "REQUEST: " + summary_of(*line));
 
             if (!request) {
                 (void) send(protocol::encode_err("could not parse request"));
@@ -244,9 +281,10 @@ namespace {
                                 [weak_connection, conn_id, app_at_subscribe](const domain::ChangeEvent &event) {
                                     if (auto conn = weak_connection.lock()) {
                                         std::string encoded = protocol::encode_event(event);
-                                        logging::log().info(
-                                            "conn=" + std::to_string(conn_id) + " app=" + app_at_subscribe +
-                                            " key=- RESPONSE (event): " + encoded);
+                                        if (traffic_mode() != Traffic::Off)
+                                            logging::log().info(
+                                                "conn=" + std::to_string(conn_id) + " app=" + app_at_subscribe + " key=- RESPONSE (event): " +
+                                                (traffic_mode() == Traffic::Full ? encoded : summary_of(encoded)));
                                         (void) conn->send_line(encoded);
                                     }
                                 });

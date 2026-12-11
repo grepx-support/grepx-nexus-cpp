@@ -228,6 +228,22 @@ public:
     select(const domain::TableName& table, const domain::PredicatePtr& predicate) const {
         std::lock_guard lock(mutex_);
         std::vector<domain::RowPtr> results;
+        if (auto id = persistence::detail::pinned_transaction_id(predicate)) {   // by key, as SqliteSnapshotStore::select
+            persistence::detail::Statement one(db_, "SELECT row_key, fields FROM nexus_rows WHERE table_name=? AND row_key=?");
+            sqlite3_bind_text(one.get(), 1, table.value().c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(one.get(), 2, id->c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(one.get()) == SQLITE_ROW) {
+                std::string text(reinterpret_cast<const char*>(sqlite3_column_text(one.get(), 1)),
+                                 static_cast<std::size_t>(sqlite3_column_bytes(one.get(), 1)));
+                auto row = std::make_shared<const domain::Row>(domain::RowKey{*id}, persistence::detail::decode_fields(text));
+                auto tx = row->fields().find("transaction_id");
+                const auto* txs = tx == row->fields().end() ? nullptr : std::get_if<std::string>(&tx->second);
+                if (txs && *txs == *id) {
+                    if (domain::matches(predicate, *row)) results.push_back(row);
+                    return results;
+                }
+            }
+        }
         persistence::detail::Statement s(db_,
             "SELECT row_key, fields FROM nexus_rows WHERE table_name=?");
         sqlite3_bind_text(s.get(), 1, table.value().c_str(), -1, SQLITE_TRANSIENT);
