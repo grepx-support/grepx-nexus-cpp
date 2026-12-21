@@ -20,6 +20,7 @@
 #include "nexus/session/session.hpp"
 #include "nexus/traits/production_traits.hpp"
 #include <atomic>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -345,7 +346,7 @@ namespace {
         }
         logging::log().info("listening on 127.0.0.1:" + std::to_string(port));
 
-        std::vector<std::jthread> connection_threads;
+        
         while (true) {
             auto socket = listener->accept();
             if (!socket) continue;
@@ -353,13 +354,15 @@ namespace {
             std::uint64_t conn_id = next_connection_id++;
             logging::log().info("conn=" + std::to_string(conn_id) + " client connected");
             auto connection = std::make_shared<server::Connection>(std::move(*socket));
-            connection_threads.emplace_back(
-                [connection, &engine, conn_id] { handle_connection(connection, engine, conn_id); });
+            std::thread([connection, &engine, conn_id] { handle_connection(connection, engine, conn_id); }).detach();
         }
     }
 } // namespace
 
 int main(int argc, char *argv[]) {
+#if !defined(_WIN32)
+    std::signal(SIGPIPE, SIG_IGN);   // a client that disconnects mid-reply must not kill the server
+#endif
     setup_logging();
 
     // Switch store at cmake configure time:
